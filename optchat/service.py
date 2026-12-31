@@ -410,6 +410,8 @@ class Service:
         return all(self.replica.machine < mid for mid in ready)
 
     def close(self):
+        if hasattr(self.replica.exchange, "close"):
+            self.replica.exchange.close()
         self.ledger.close()
         self.store.close()
 

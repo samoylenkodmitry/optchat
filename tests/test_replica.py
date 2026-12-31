@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +59,89 @@ class TwoMachines(unittest.TestCase):
 
     def order(self, service):
         return [m.text for m in service.store.root]
+
+    def test_caught_up_peers_do_not_list_archives(self):
+        ex = self.a.replica.exchange
+        with patch.object(ex, "files", side_effect=AssertionError("archive scan")), \
+                patch.object(ex, "read", wraps=ex.read) as read:
+            self.sync(self.a)
+            self.assertEqual(read.call_count, 1)
+            self.assertTrue(read.call_args.args[0].endswith("/heartbeat.json"))
+
+    def test_one_new_batch_reads_only_that_file(self):
+        self.say(self.b, "b1", "hello", 0)
+        self.sync(self.b)
+        ex = self.a.replica.exchange
+        with patch.object(ex, "files", side_effect=AssertionError("archive scan")), \
+                patch.object(ex, "read", wraps=ex.read) as read:
+            self.sync(self.a)
+            self.assertEqual(read.call_count, 2)
+            self.assertTrue(read.call_args.args[0].endswith("/000000000000-000000000000.jsonl.gz"))
+        self.assertEqual(self.order(self.a), ["hello"])
+
+    def test_multiple_batches_need_listing_and_a_gap_stops_progress(self):
+        for i in range(2):
+            self.say(self.b, f"b{i}", f"hello{i}", 0)
+            self.sync(self.b)
+        base = self.root / "shared" / "machines" / self.b.replica.machine / "messages"
+        first = base / "000000000000-000000000000.jsonl.gz"
+        body = first.read_bytes()
+        first.unlink()
+        self.sync(self.a)
+        self.assertEqual(self.order(self.a), [])
+        self.assertEqual(self.a.replica.state["machines"][self.b.replica.machine]["have_seq"], 0)
+        first.write_bytes(body)
+        self.sync(self.a)
+        self.assertEqual(self.order(self.a), ["hello0", "hello1"])
+
+    def test_batch_published_before_crash_is_found_after_peer_goes_offline(self):
+        path = self.root / "shared" / "machines" / self.b.replica.machine / "heartbeat.json"
+        old = path.read_bytes()
+        self.say(self.b, "b1", "hello", 0)
+        self.sync(self.b)
+        path.write_bytes(old)
+        self.clock.t += 601
+        self.sync(self.a)
+        self.assertEqual(self.order(self.a), ["hello"])
+
+    def test_offline_archives_are_rechecked_for_late_files(self):
+        path = self.root / "shared" / "machines" / self.b.replica.machine / "heartbeat.json"
+        old = path.read_bytes()
+        self.clock.t += 601
+        ex = self.a.replica.exchange
+        with patch.object(ex, "files", wraps=ex.files) as files:
+            self.sync(self.a)
+            self.assertEqual(files.call_count, 2)
+            self.clock.t += 15
+            self.sync(self.a)
+            self.assertEqual(files.call_count, 2)
+        self.say(self.b, "b1", "late", 0)
+        self.sync(self.b)
+        path.write_bytes(old)
+        self.clock.t += 600
+        self.sync(self.a)
+        self.assertEqual(self.order(self.a), ["late"])
+
+    def test_returning_peer_is_read_on_first_sync(self):
+        self.clock.t += 601
+        self.sync(self.a)
+        self.say(self.b, "b1", "back", 0)
+        self.sync(self.b, self.a)
+        self.assertEqual(self.order(self.a), ["back"])
+
+    def test_invalid_count_does_not_skip_a_batch_or_advance_the_watermark(self):
+        self.say(self.b, "b1", "hello", 0)
+        self.sync(self.b)
+        mid = self.b.replica.machine
+        path = self.root / "shared" / "machines" / mid / "heartbeat.json"
+        heartbeat = json.loads(path.read_bytes())
+        heartbeat["seq"] = "bad"
+        path.write_text(json.dumps(heartbeat))
+        self.sync(self.a)
+        self.assertEqual(self.a.replica.state["machines"][mid]["have_seq"], 1)
+        self.assertEqual(self.order(self.a), [])
+        self.sync(self.b, self.a)
+        self.assertEqual(self.order(self.a), ["hello"])
 
     def test_online_machines_agree_on_one_order(self):
         for at, (service, text) in enumerate([(self.a, "a1"), (self.b, "b1"), (self.a, "a2"), (self.b, "b2")], 1):

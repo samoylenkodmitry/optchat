@@ -27,7 +27,7 @@ The command prints the link to the key page of the Claude Console, https://platf
 
 Run the command on one machine. The other machines get the key through the shared folder within about a minute, and a removal reaches them the same way:
 
-- The machine writes `{"key": ..., "date": ...}` to `machines/<its id>/api-key.json`. rclone gets the data on stdin, so the key never appears on a command line.
+- The machine writes `{"key": ..., "date": ...}` to `machines/<its id>/api-key.json`. OptChat sends the data to rclone over a private Unix socket or through standard input. The key never appears on a command line.
 - Its heartbeat holds only the date of the change. A machine that sees a newer date reads the file and stores the key in its own `~/.config/optchat/anthropic-api-key`. A machine that had shared an older key deletes its file.
 - The key has the same protection as the memory: an encrypted remote keeps it encrypted at rest, and whoever can read the shared folder can read the key. Give the key its own workspace with a spend limit in the Console, so that a leaked key can spend only that limit. Revoke it in the Console if a machine is lost.
 
@@ -65,6 +65,10 @@ No file has two writers, so a sync of whole files cannot lose data.
 - Access: the service reads the rclone remote directly, so the cache of a mount cannot delay the exchange. The folder holds the complete history in compressed form. An encrypted remote also keeps it encrypted at rest.
 
 Keep the clocks of the machines synchronized with NTP. A large clock difference delays the order or groups a short stretch in different ways.
+
+OptChat checks each machine's heartbeat on every sync. When the counts match the local copy, it skips the archive listings. For one new batch, it tries the expected file first. It checks the archives when a machine goes offline and at least every ten minutes after that, in case the machine stopped before it could update its heartbeat.
+
+The service reuses one rclone process over a private Unix socket. If rclone cannot start in this mode, OptChat runs a command for each operation. To select that mode yourself, set `"persistent": false` inside `exchange` in `~/.config/optchat/config.json` and restart the service.
 
 ## Install
 

@@ -31,6 +31,7 @@ from itertools import chain
 from pathlib import Path
 
 from .memory import Part
+from .rclone_session import RcloneSession
 from .storage import KINDS, normalize_origin
 from .util import atomic_json, json_text, valid_unicode
 
@@ -117,10 +118,32 @@ class DirExchange:
 class RcloneExchange:
     """An rclone remote, read directly so mount caches cannot delay the sync."""
 
-    def __init__(self, remote, *, rclone="rclone", config=None, timeout=120):
+    def __init__(self, remote, *, rclone="rclone", config=None, timeout=120, persistent=False):
         self.remote = remote.rstrip("/")
         self.base = [rclone] + (["--config", str(Path(config).expanduser())] if config else [])
         self.timeout = timeout
+        self.session = RcloneSession(self.base, self.remote, timeout) if persistent else None
+        self.closed = False
+
+    def _connected(self):
+        if self.closed:
+            raise OSError("Exchange stopped")
+        if self.session:
+            try:
+                self.session.start()
+            except OSError:
+                if self.closed:
+                    raise
+                # Older rclone builds may lack Unix socket support. Fall back
+                # only at startup, before handing any data to the helper.
+                self.session.close()
+                self.session = None
+        return self.session
+
+    def close(self):
+        self.closed = True
+        if self.session:
+            self.session.close()
 
     def describe(self):
         return f"rclone:{self.remote}"
@@ -138,20 +161,30 @@ class RcloneExchange:
         return f"{self.remote}/{rel}" if rel else self.remote
 
     def files(self, rel):
+        if session := self._connected():
+            return session.listing(rel, dirs=False)
         out = self._run("lsf", "--files-only", self._path(rel), missing_ok=True)
         return sorted(out.decode().split()) if out else []
 
     def dirs(self, rel):
+        if session := self._connected():
+            return session.listing(rel, dirs=True)
         out = self._run("lsf", "--dirs-only", self._path(rel), missing_ok=True)
         return sorted(name.rstrip("/") for name in out.decode().split()) if out else []
 
     def read(self, rel):
+        if session := self._connected():
+            return session.read(rel)
         return self._run("cat", self._path(rel), missing_ok=True)
 
     def delete(self, rel):
+        if session := self._connected():
+            return session.delete(rel)
         self._run("deletefile", self._path(rel), missing_ok=True)
 
     def write(self, rel, data: bytes):
+        if session := self._connected():
+            return session.write(rel, data)
         tmp = f"{rel}.{secrets.token_hex(4)}.tmp"
         self._run("rcat", self._path(tmp), data=data)
         # --ignore-times: without modtimes or common hashes rclone compares by size
@@ -166,7 +199,8 @@ def make_exchange(config):
     if spec.get("type") == "dir":
         return DirExchange(spec["path"])
     if spec.get("type") == "rclone":
-        return RcloneExchange(spec["remote"], rclone=spec.get("rclone", "rclone"), config=spec.get("config"))
+        return RcloneExchange(spec["remote"], rclone=spec.get("rclone", "rclone"), config=spec.get("config"),
+                              persistent=spec.get("persistent", True))
     raise ValueError("exchange.type must be 'dir' or 'rclone'")
 
 
@@ -209,6 +243,7 @@ class Replica:
         self.sealed = set(self.positions)
         self.started = clock()
         self.synced = False  # no exchange round has completed since start
+        self._offline_scans = {}  # exchange worker only, never used to acknowledge data
         # (sort time, gid) of the latest placed message; anything sorting before it is late.
         self.last_key = max((self.sort_key(self.record_for(m), m.gid) for m in store.root), default=(float("-inf"), "", -1))
         self.keys = {}
@@ -250,7 +285,8 @@ class Replica:
                 continue
             if not fresh:
                 continue
-            complete = info.get("have_seq", 0) >= hb.get("seq", 0)
+            seq = hb.get("seq", 0)
+            complete = type(seq) is int and 0 <= seq <= info.get("have_seq", 0)
             stuck = info.get("blocked_since") and now - info["blocked_since"] > self.offline_after
             if complete:
                 marks[mid] = stamp(hb["watermark"])
@@ -356,6 +392,53 @@ class Replica:
         have = {mid: (info.get("have_seq", 0), info.get("have_sum", 0)) for mid, info in self.state["machines"].items()}
         return {"own": own, "sums": sums, "have": have, "uploaded_seq": self.state["uploaded_seq"], "uploaded_sum": self.state["uploaded_sum"]}
 
+    def _batches(self, mid, kind, have, heartbeat):
+        """Use advertised counts as hints, never as acknowledgement of a download."""
+        folder = f"machines/{mid}/{kind}"
+        count = updated = None
+        if heartbeat and heartbeat.get("machine", mid) == mid:
+            count = heartbeat.get("seq" if kind == "messages" else "sum")
+            try:
+                updated = stamp(heartbeat["updated"])
+            except (KeyError, ValueError, TypeError):
+                pass
+        offline = None
+        if type(count) is int and 0 <= count <= have and updated is not None:
+            now = self.clock()
+            if now - updated <= self.offline_after:
+                self._offline_scans.pop(folder, None)
+                if count == have:
+                    return
+            else:
+                # Check once when a peer goes offline, then periodically
+                # for late files. A changed heartbeat bypasses the cache.
+                offline = (updated, count, have)
+                previous, scanned = self._offline_scans.get(folder, (None, 0))
+                if previous == offline and 0 <= now - scanned < min(600, self.offline_after):
+                    return
+        elif type(count) is int and have < count <= min(have + BATCH_RECORDS, 10**12):
+            # A single new batch is typical. Older peers use the same
+            # range names. Several batches or a gap need the full list.
+            name = f"{have:012d}-{count - 1:012d}.jsonl.gz"
+            data = self.exchange.read(f"{folder}/{name}")
+            if data is not None:
+                yield have, count - 1, name, data
+                return
+        # Scan when the peer is offline too. A writer may have stopped
+        # between publishing a batch and updating its heartbeat.
+        for first, last, name in range_files(self.exchange.files(folder)):
+            if last < have:
+                continue
+            if first > have:
+                return
+            data = self.exchange.read(f"{folder}/{name}")
+            if data is None:
+                return
+            yield first, last, name, data
+            have = last + 1
+        if offline is not None:
+            self._offline_scans[folder] = (offline, self.clock())
+
     def exchange_round(self, out):
         """Network I/O only, so it can run on a worker thread. It returns the data for apply()."""
         ex, me = self.exchange, f"machines/{self.machine}"
@@ -383,16 +466,12 @@ class Replica:
             got = {"messages": [], "summaries": [], "have_seq": have_seq, "have_sum": have_sum}
             try:
                 raw = ex.read(f"machines/{mid}/heartbeat.json")
-                got["heartbeat"] = json.loads(raw) if raw else None
+                heartbeat = json.loads(raw) if raw else None
+                if heartbeat is not None and not isinstance(heartbeat, dict):
+                    raise ValueError("Malformed peer heartbeat")
+                got["heartbeat"] = heartbeat
                 for kind, field in (("messages", "have_seq"), ("summaries", "have_sum")):
-                    for first, last, name in range_files(ex.files(f"machines/{mid}/{kind}")):
-                        if last < got[field]:
-                            continue
-                        if first > got[field]:
-                            break  # A gap: the missing file is not visible yet.
-                        data = ex.read(f"machines/{mid}/{kind}/{name}")
-                        if data is None:
-                            break
+                    for first, last, name, data in self._batches(mid, kind, got[field], got["heartbeat"]):
                         records = decode_batch(data)
                         if len(records) != last - first + 1:
                             raise ValueError(f"{mid}/{kind}/{name} has the wrong record count")
